@@ -1,0 +1,141 @@
+// Checks vae_forward against textbook formulas and vae_backward against central
+// finite differences. Build with double precision: make gradcheck
+
+#include "vae.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static_assert(sizeof(real) == sizeof(double), "build with -DVAE_REAL=double");
+
+static const double PI = 3.14159265358979323846264338327950288;
+
+static const char *param_name(const Vae *m, size_t idx, char *buf, size_t n)
+{
+        const real *p = m->params + idx;
+        for (int k = 0; k < 6; k++) {
+                const Linear *l = k < 3 ? &m->enc[k] : &m->dec[k - 3];
+                if (p >= l->w && p < l->w + l->in * l->out) {
+                        snprintf(buf, n, "%s%d.w", k < 3 ? "enc" : "dec", k % 3);
+                        return buf;
+                }
+                if (p >= l->b && p < l->b + l->out) {
+                        snprintf(buf, n, "%s%d.b", k < 3 ? "enc" : "dec", k % 3);
+                        return buf;
+                }
+        }
+        return "?";
+}
+
+// log_w from the plain definitions: N(z; 0, 1), N(z; loc, scale^2), Bernoulli(sigmoid(logit)).
+static double reference_log_w(const Vae *m, const VaeWork *w, const real *x, size_t b)
+{
+        size_t D = m->data, L = m->latent;
+        double log_pz = 0, log_qz = 0, log_px = 0;
+        for (size_t j = 0; j < L; j++) {
+                double z = w->z[b * L + j];
+                double loc = w->out[b * 2 * L + j];
+                double var = (double)w->scale[b * L + j] * w->scale[b * L + j];
+                log_pz += -0.5 * log(2 * PI) - 0.5 * z * z;
+                log_qz += -0.5 * log(2 * PI * var) - (z - loc) * (z - loc) / (2 * var);
+        }
+        for (size_t i = 0; i < D; i++) {
+                double p = 1 / (1 + exp(-(double)w->logits[b * D + i]));
+                double xi = x[b * D + i];
+                log_px += xi * log(p) + (1 - xi) * log(1 - p);
+        }
+        return log_pz + log_px - log_qz;
+}
+
+// n_probe == 0: check every parameter; otherwise a random sample of n_probe.
+static int check(const char *name, size_t data, size_t latent, size_t batch, size_t n_probe, uint64_t seed)
+{
+        Rng rng;
+        Vae m;
+        VaeWork w;
+        rng_seed(&rng, seed);
+        if (vae_init(&m, data, latent, &rng) != VAE_OK || vae_work_init(&w, &m, batch) != VAE_OK) {
+                fprintf(stderr, "out of memory\n");
+                return 1;
+        }
+
+        real *x = malloc(batch * data * sizeof(real));
+        real *analytic = malloc(m.n_params * sizeof(real));
+        if (!x || !analytic) {
+                fprintf(stderr, "out of memory\n");
+                return 1;
+        }
+        for (size_t i = 0; i < batch * data; i++)
+                x[i] = rng_uniform(&rng) < 0.5 ? 1 : 0;
+        vae_draw_eps(&w, &m, batch, &rng);
+
+        // forward
+        vae_forward(&m, &w, x, batch);
+        double fwd_err = 0;
+        for (size_t b = 0; b < batch; b++) {
+                double ref = reference_log_w(&m, &w, x, b);
+                double e = fabs(ref - w.log_w[b]) / fabs(ref);
+                if (e > fwd_err)
+                        fwd_err = e;
+        }
+
+        // backward
+        vae_zero_grad(&m);
+        vae_backward(&m, &w, x, batch);
+        for (size_t i = 0; i < m.n_params; i++)
+                analytic[i] = m.grads[i];
+
+        // finite differences on the same x and eps
+        const double h = 1e-4;   // rounding noise ~ eps * |loss| / h dominates truncation here
+        size_t n = n_probe ? n_probe : m.n_params;
+        double worst = 0;
+        size_t worst_idx = 0;
+        for (size_t t = 0; t < n; t++) {
+                size_t idx = t;
+                if (n_probe) {   // round-robin over the 12 blocks, random element within
+                        const Linear *l = (t / 2) % 6 < 3 ? &m.enc[(t / 2) % 6] : &m.dec[(t / 2) % 6 - 3];
+                        const real *base = t % 2 ? l->b : l->w;
+                        size_t size = t % 2 ? l->out : l->in * l->out;
+                        idx = (size_t)(base - m.params) + rng_next(&rng) % size;
+                }
+                real orig = m.params[idx];
+                m.params[idx] = orig + h;
+                vae_forward(&m, &w, x, batch);
+                double lp = vae_loss(&w, batch);
+                m.params[idx] = orig - h;
+                vae_forward(&m, &w, x, batch);
+                double lm = vae_loss(&w, batch);
+                m.params[idx] = orig;
+
+                double num = (lp - lm) / (2 * h);
+                double a = analytic[idx];
+                double err = fabs(a - num) / (fabs(a) + fabs(num) + 1e-3);
+                if (err > worst) {
+                        worst = err;
+                        worst_idx = idx;
+                }
+        }
+
+        char buf[16];
+        int ok = fwd_err < 1e-12 && worst < 1e-5;
+        printf("%-28s params %-7zu probed %-7zu forward rel err %.1e  grad worst err %.1e (%s)  %s\n",
+               name, m.n_params, n, fwd_err, worst, param_name(&m, worst_idx, buf, sizeof buf),
+               ok ? "ok" : "FAIL");
+
+        free(x);
+        free(analytic);
+        vae_work_free(&w);
+        vae_free(&m);
+        return !ok;
+}
+
+int main(void)
+{
+        int fail = 0;
+        for (uint64_t seed = 1; seed <= 3; seed++)
+                fail |= check("tiny, all parameters", 20, 5, 4, 0, seed);
+        for (uint64_t seed = 1; seed <= 2; seed++)
+                fail |= check("mnist size, 600 stratified", 784, 128, 3, 600, seed);
+        puts(fail ? "FAIL" : "PASS");
+        return fail;
+}

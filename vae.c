@@ -1,0 +1,278 @@
+#include "vae.h"
+#include <stdlib.h>
+#include <string.h>
+#include <tgmath.h>
+
+static const double LOG_2PI = 1.837877066409345483560659472811;
+
+/* ---- scalar helpers ---------------------------------------------------- */
+
+static inline real softplus(real a)
+{
+        return a > 20 ? a : log1p(exp(a));   // same threshold as torch.nn.Softplus
+}
+
+static inline real sigmoid(real a)
+{
+        if (a >= 0)
+                return 1 / (1 + exp(-a));
+        real e = exp(a);
+        return e / (1 + e);
+}
+
+static void relu(real *v, size_t n)
+{
+        for (size_t i = 0; i < n; i++)
+                v[i] = v[i] > 0 ? v[i] : 0;
+}
+
+// g *= (act > 0); act is the post-ReLU activation, so act > 0 <=> pre-activation > 0.
+static void relu_bwd(real *g, const real *act, size_t n)
+{
+        for (size_t i = 0; i < n; i++)
+                g[i] = act[i] > 0 ? g[i] : 0;
+}
+
+/* ---- linear layer ------------------------------------------------------ */
+
+// y[b][o] = b[o] + sum_i x[b][i] * w[o][i]
+static void linear_fwd(const Linear *l, const real *x, real *y, size_t batch)
+{
+        for (size_t b = 0; b < batch; b++) {
+                const real *xb = x + b * l->in;
+                real *yb = y + b * l->out;
+                for (size_t o = 0; o < l->out; o++) {
+                        const real *wo = l->w + o * l->in;
+                        real acc = 0;
+                        for (size_t i = 0; i < l->in; i++)
+                                acc += xb[i] * wo[i];
+                        yb[o] = acc + l->b[o];
+                }
+        }
+}
+
+// Accumulates gw, gb. If gx is not NULL it is overwritten with gy * w.
+static void linear_bwd(Linear *l, const real *x, const real *gy, real *gx, size_t batch)
+{
+        for (size_t b = 0; b < batch; b++) {
+                const real *xb = x + b * l->in;
+                const real *gyb = gy + b * l->out;
+                real *gxb = gx ? gx + b * l->in : NULL;
+                if (gxb)
+                        memset(gxb, 0, l->in * sizeof(real));
+                for (size_t o = 0; o < l->out; o++) {
+                        real g = gyb[o];
+                        real *gwo = l->gw + o * l->in;
+                        l->gb[o] += g;
+                        for (size_t i = 0; i < l->in; i++)
+                                gwo[i] += g * xb[i];
+                        if (gxb) {
+                                const real *wo = l->w + o * l->in;
+                                for (size_t i = 0; i < l->in; i++)
+                                        gxb[i] += g * wo[i];
+                        }
+                }
+        }
+}
+
+/* ---- model ------------------------------------------------------------- */
+
+VaeStatus vae_init(Vae *m, size_t data, size_t latent, Rng *rng)
+{
+        size_t hidden = 2 * latent;
+        size_t dims[6][2] = {
+                {data, hidden}, {hidden, hidden}, {hidden, 2 * latent},   // enc
+                {latent, hidden}, {hidden, hidden}, {hidden, data},       // dec
+        };
+
+        m->data = data;
+        m->latent = latent;
+        m->hidden = hidden;
+
+        size_t n = 0;
+        for (int k = 0; k < 6; k++)
+                n += dims[k][0] * dims[k][1] + dims[k][1];
+        m->n_params = n;
+        m->params = calloc(n, sizeof(real));
+        m->grads = calloc(n, sizeof(real));
+        if (!m->params || !m->grads) {
+                vae_free(m);
+                return VAE_ERR_NOMEM;
+        }
+
+        real *p = m->params;
+        real *g = m->grads;
+        for (int k = 0; k < 6; k++) {
+                Linear *l = k < 3 ? &m->enc[k] : &m->dec[k - 3];
+                l->in = dims[k][0];
+                l->out = dims[k][1];
+                l->w = p;
+                l->gw = g;
+                p += l->in * l->out;
+                g += l->in * l->out;
+                l->b = p;
+                l->gb = g;
+                p += l->out;
+                g += l->out;
+
+                double bound = 1.0 / sqrt((double)l->in);
+                for (real *q = l->w; q < l->b + l->out; q++)   // w then b are contiguous
+                        *q = (real)((2 * rng_uniform(rng) - 1) * bound);
+        }
+        return VAE_OK;
+}
+
+void vae_free(Vae *m)
+{
+        free(m->params);
+        free(m->grads);
+        m->params = m->grads = NULL;
+}
+
+void vae_zero_grad(Vae *m)
+{
+        memset(m->grads, 0, m->n_params * sizeof(real));
+}
+
+VaeStatus vae_work_init(VaeWork *w, const Vae *m, size_t cap)
+{
+        size_t D = m->data, L = m->latent, H = m->hidden;
+        struct {
+                real **p;
+                size_t n;
+        } slots[] = {
+                {&w->eps, cap * L}, {&w->h1, cap * H}, {&w->h2, cap * H}, {&w->out, cap * 2 * L},
+                {&w->scale, cap * L}, {&w->z, cap * L}, {&w->d1, cap * H}, {&w->d2, cap * H},
+                {&w->logits, cap * D}, {&w->log_w, cap},
+                {&w->g_logits, cap * D}, {&w->g_d2, cap * H}, {&w->g_d1, cap * H}, {&w->g_z, cap * L},
+                {&w->g_out, cap * 2 * L}, {&w->g_h2, cap * H}, {&w->g_h1, cap * H},
+        };
+        size_t n_slots = sizeof slots / sizeof slots[0];
+
+        size_t total = 0;
+        for (size_t i = 0; i < n_slots; i++)
+                total += slots[i].n;
+        w->mem = calloc(total, sizeof(real));
+        if (!w->mem)
+                return VAE_ERR_NOMEM;
+        w->cap = cap;
+
+        real *p = w->mem;
+        for (size_t i = 0; i < n_slots; i++) {
+                *slots[i].p = p;
+                p += slots[i].n;
+        }
+        return VAE_OK;
+}
+
+void vae_work_free(VaeWork *w)
+{
+        free(w->mem);
+        w->mem = NULL;
+}
+
+void vae_draw_eps(VaeWork *w, const Vae *m, size_t batch, Rng *rng)
+{
+        for (size_t i = 0; i < batch * m->latent; i++)
+                w->eps[i] = (real)rng_normal(rng);
+}
+
+void vae_forward(const Vae *m, VaeWork *w, const real *x, size_t batch)
+{
+        size_t D = m->data, L = m->latent, H = m->hidden;
+
+        // inference network
+        linear_fwd(&m->enc[0], x, w->h1, batch);
+        relu(w->h1, batch * H);
+        linear_fwd(&m->enc[1], w->h1, w->h2, batch);
+        relu(w->h2, batch * H);
+        linear_fwd(&m->enc[2], w->h2, w->out, batch);
+
+        // reparameterised sample
+        for (size_t b = 0; b < batch; b++) {
+                const real *loc = w->out + b * 2 * L;
+                const real *scale_arg = loc + L;
+                for (size_t j = 0; j < L; j++) {
+                        real s = softplus(scale_arg[j]);
+                        w->scale[b * L + j] = s;
+                        w->z[b * L + j] = loc[j] + s * w->eps[b * L + j];
+                }
+        }
+
+        // generative network
+        linear_fwd(&m->dec[0], w->z, w->d1, batch);
+        relu(w->d1, batch * H);
+        linear_fwd(&m->dec[1], w->d1, w->d2, batch);
+        relu(w->d2, batch * H);
+        linear_fwd(&m->dec[2], w->d2, w->logits, batch);
+
+        // log_w = log p(z) + log p(x | z) - log q(z | x), summed in double
+        for (size_t b = 0; b < batch; b++) {
+                double log_pz = 0, log_qz = 0, log_px = 0;
+                for (size_t j = 0; j < L; j++) {
+                        double z = w->z[b * L + j];
+                        double e = w->eps[b * L + j];
+                        double s = w->scale[b * L + j];
+                        log_pz += -0.5 * LOG_2PI - 0.5 * z * z;
+                        // N(z; loc, s^2) at z = loc + s * e
+                        log_qz += -0.5 * LOG_2PI - log(s) - 0.5 * e * e;
+                }
+                const real *lg = w->logits + b * D;
+                const real *xb = x + b * D;
+                for (size_t i = 0; i < D; i++) {
+                        // negative BCE-with-logits
+                        double l = lg[i];
+                        log_px += l * xb[i] - (l > 0 ? l : 0) - log1p(exp(-fabs(l)));
+                }
+                w->log_w[b] = (real)(log_pz + log_px - log_qz);
+        }
+}
+
+void vae_backward(Vae *m, VaeWork *w, const real *x, size_t batch)
+{
+        size_t D = m->data, L = m->latent, H = m->hidden;
+
+        // d(-log p(x | z))/d logits = sigmoid(logits) - x
+        for (size_t i = 0; i < batch * D; i++)
+                w->g_logits[i] = sigmoid(w->logits[i]) - x[i];
+
+        // generative network, down to z
+        linear_bwd(&m->dec[2], w->d2, w->g_logits, w->g_d2, batch);
+        relu_bwd(w->g_d2, w->d2, batch * H);
+        linear_bwd(&m->dec[1], w->d1, w->g_d2, w->g_d1, batch);
+        relu_bwd(w->g_d1, w->d1, batch * H);
+        linear_bwd(&m->dec[0], w->z, w->g_d1, w->g_z, batch);
+
+        // z = loc + scale * eps.
+        // dL/dz = g_z + z   (the + z is from -log p(z)).
+        // Total derivative of log q(z | x) w.r.t. loc is 0 and w.r.t. scale is -1/scale
+        // (the z-path and the explicit path cancel), so
+        //   dL/dloc = dL/dz,   dL/dscale = dL/dz * eps - 1/scale,
+        // and scale = softplus(scale_arg) gives d scale / d scale_arg = sigmoid(scale_arg).
+        for (size_t b = 0; b < batch; b++) {
+                const real *scale_arg = w->out + b * 2 * L + L;
+                real *g_loc = w->g_out + b * 2 * L;
+                real *g_scale_arg = g_loc + L;
+                for (size_t j = 0; j < L; j++) {
+                        size_t k = b * L + j;
+                        real gz = w->g_z[k] + w->z[k];
+                        g_loc[j] = gz;
+                        g_scale_arg[j] = (gz * w->eps[k] - 1 / w->scale[k]) * sigmoid(scale_arg[j]);
+                }
+        }
+
+        // inference network
+        linear_bwd(&m->enc[2], w->h2, w->g_out, w->g_h2, batch);
+        relu_bwd(w->g_h2, w->h2, batch * H);
+        linear_bwd(&m->enc[1], w->h1, w->g_h2, w->g_h1, batch);
+        relu_bwd(w->g_h1, w->h1, batch * H);
+        linear_bwd(&m->enc[0], x, w->g_h1, NULL, batch);
+}
+
+double vae_loss(const VaeWork *w, size_t batch)
+{
+        double s = 0;
+        for (size_t b = 0; b < batch; b++)
+                s -= w->log_w[b];
+        return s;
+}
