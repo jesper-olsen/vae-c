@@ -1,5 +1,6 @@
-// Checks vae_forward against textbook formulas and vae_backward against central
-// finite differences. Build with double precision: make gradcheck
+// Checks vae_forward against textbook formulas, vae_backward against central finite
+// differences, and vae_eval against a brute-force two-pass computation.
+// Build with double precision: make gradcheck
 
 #include "vae.h"
 #include <math.h>
@@ -129,6 +130,60 @@ static int check(const char *name, size_t data, size_t latent, size_t batch, siz
         return !ok;
 }
 
+// vae_eval (encode once, streaming logsumexp) against explicitly stored log_w from
+// vae_forward, drawing the same noise stream.
+static int check_eval(void)
+{
+        enum { DATA = 20, LATENT = 5, BATCH = 4, S = 50 };
+        Rng rng, r1, r2;
+        Vae m;
+        VaeWork w;
+        rng_seed(&rng, 11);
+        if (vae_init(&m, DATA, LATENT, &rng) != VAE_OK || vae_work_init(&w, &m, BATCH) != VAE_OK) {
+                fprintf(stderr, "out of memory\n");
+                return 1;
+        }
+
+        real x[BATCH * DATA];
+        double lw[S][BATCH];
+        for (size_t i = 0; i < BATCH * DATA; i++)
+                x[i] = rng_uniform(&rng) < 0.5 ? 1 : 0;
+
+        double elbo = 0, log_px = 0;
+        rng_seed(&r1, 7);
+        vae_eval(&m, &w, x, BATCH, S, &r1, &elbo, &log_px);
+
+        rng_seed(&r2, 7);
+        for (size_t s = 0; s < S; s++) {
+                vae_draw_eps(&w, &m, BATCH, &r2);
+                vae_forward(&m, &w, x, BATCH);
+                for (size_t b = 0; b < BATCH; b++)
+                        lw[s][b] = w.log_w[b];
+        }
+        double elbo_ref = 0, log_px_ref = 0;
+        for (size_t b = 0; b < BATCH; b++) {
+                double mx = lw[0][b], sum = 0, tot = 0;
+                for (size_t s = 0; s < S; s++)
+                        mx = lw[s][b] > mx ? lw[s][b] : mx;
+                for (size_t s = 0; s < S; s++) {
+                        sum += exp(lw[s][b] - mx);
+                        tot += lw[s][b];
+                }
+                elbo_ref += tot / S;
+                log_px_ref += mx + log(sum) - log((double)S);
+        }
+
+        double e1 = fabs(elbo - elbo_ref) / fabs(elbo_ref);
+        double e2 = fabs(log_px - log_px_ref) / fabs(log_px_ref);
+        int ok = e1 < 1e-12 && e2 < 1e-12 && log_px >= elbo;   // Jensen: log mean exp >= mean log
+        printf("%-28s samples %-6d elbo rel err %.1e  log p(x) rel err %.1e  log p(x) >= elbo: %s  %s\n",
+               "eval vs two-pass", S, e1, e2, log_px >= elbo ? "yes" : "NO", ok ? "ok" : "FAIL");
+
+        vae_work_free(&w);
+        vae_free(&m);
+        return !ok;
+}
+
 int main(void)
 {
         int fail = 0;
@@ -136,6 +191,7 @@ int main(void)
                 fail |= check("tiny, all parameters", 20, 5, 4, 0, seed);
         for (uint64_t seed = 1; seed <= 2; seed++)
                 fail |= check("mnist size, 600 stratified", 784, 128, 3, 600, seed);
+        fail |= check_eval();
         puts(fail ? "FAIL" : "PASS");
         return fail;
 }

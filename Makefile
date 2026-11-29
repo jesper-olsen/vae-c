@@ -3,8 +3,11 @@ CFLAGS = -Wall -Wextra -O3 -std=c23 -ffast-math -fno-finite-math-only -march=nat
 #CFLAGS = -Wall -O0 -std=c23 -g -fsanitize=address -fsanitize=undefined
 LDFLAGS = -lm
 
-SRC := gradcheck.c vae.c rng.c
-HEADERS := vae.h rng.h
+# directory containing mnist.h (single-header loader, github.com/jesper-olsen/mnist-c)
+MNIST_DIR ?= ../mnist-c
+
+SRC := train.c gradcheck.c opt.c vae.c rng.c
+HEADERS := opt.h vae.h rng.h
 
 ASTYLE_OPTS := --style=kr \
                --indent=spaces=8 \
@@ -15,17 +18,20 @@ ASTYLE_OPTS := --style=kr \
 
 .PHONY: all test clean fmt
 
-all: gradcheck
+all: train gradcheck
+
+train: train.c opt.c vae.c rng.c $(HEADERS) $(MNIST_DIR)/mnist.h
+	$(CC) $(CFLAGS) -I$(MNIST_DIR) -o $@ train.c opt.c vae.c rng.c $(LDFLAGS)
 
 # double precision: finite differences are useless in float
-gradcheck: $(SRC) $(HEADERS)
-	$(CC) $(CFLAGS) -DVAE_REAL=double -o $@ $(SRC) $(LDFLAGS)
+gradcheck: gradcheck.c vae.c rng.c vae.h rng.h
+	$(CC) $(CFLAGS) -DVAE_REAL=double -o $@ gradcheck.c vae.c rng.c $(LDFLAGS)
 
 test: gradcheck
 	./gradcheck
 
 clean:
-	rm -f gradcheck
+	rm -f train gradcheck
 
 fmt:
 	astyle $(ASTYLE_OPTS) $(SRC) $(HEADERS)

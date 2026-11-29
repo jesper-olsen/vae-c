@@ -153,8 +153,11 @@ VaeStatus vae_work_init(VaeWork *w, const Vae *m, size_t cap)
         for (size_t i = 0; i < n_slots; i++)
                 total += slots[i].n;
         w->mem = calloc(total, sizeof(real));
-        if (!w->mem)
+        w->acc = calloc(3 * cap, sizeof(double));
+        if (!w->mem || !w->acc) {
+                vae_work_free(w);
                 return VAE_ERR_NOMEM;
+        }
         w->cap = cap;
 
         real *p = w->mem;
@@ -168,7 +171,9 @@ VaeStatus vae_work_init(VaeWork *w, const Vae *m, size_t cap)
 void vae_work_free(VaeWork *w)
 {
         free(w->mem);
+        free(w->acc);
         w->mem = NULL;
+        w->acc = NULL;
 }
 
 void vae_draw_eps(VaeWork *w, const Vae *m, size_t batch, Rng *rng)
@@ -177,25 +182,33 @@ void vae_draw_eps(VaeWork *w, const Vae *m, size_t batch, Rng *rng)
                 w->eps[i] = (real)rng_normal(rng);
 }
 
-void vae_forward(const Vae *m, VaeWork *w, const real *x, size_t batch)
+void vae_encode(const Vae *m, VaeWork *w, const real *x, size_t batch)
 {
-        size_t D = m->data, L = m->latent, H = m->hidden;
+        size_t L = m->latent, H = m->hidden;
 
-        // inference network
         linear_fwd(&m->enc[0], x, w->h1, batch);
         relu(w->h1, batch * H);
         linear_fwd(&m->enc[1], w->h1, w->h2, batch);
         relu(w->h2, batch * H);
         linear_fwd(&m->enc[2], w->h2, w->out, batch);
 
+        for (size_t b = 0; b < batch; b++) {
+                const real *scale_arg = w->out + b * 2 * L + L;
+                for (size_t j = 0; j < L; j++)
+                        w->scale[b * L + j] = softplus(scale_arg[j]);
+        }
+}
+
+void vae_log_weights(const Vae *m, VaeWork *w, const real *x, size_t batch)
+{
+        size_t D = m->data, L = m->latent, H = m->hidden;
+
         // reparameterised sample
         for (size_t b = 0; b < batch; b++) {
                 const real *loc = w->out + b * 2 * L;
-                const real *scale_arg = loc + L;
                 for (size_t j = 0; j < L; j++) {
-                        real s = softplus(scale_arg[j]);
-                        w->scale[b * L + j] = s;
-                        w->z[b * L + j] = loc[j] + s * w->eps[b * L + j];
+                        size_t k = b * L + j;
+                        w->z[k] = loc[j] + w->scale[k] * w->eps[k];
                 }
         }
 
@@ -226,6 +239,12 @@ void vae_forward(const Vae *m, VaeWork *w, const real *x, size_t batch)
                 }
                 w->log_w[b] = (real)(log_pz + log_px - log_qz);
         }
+}
+
+void vae_forward(const Vae *m, VaeWork *w, const real *x, size_t batch)
+{
+        vae_encode(m, w, x, batch);
+        vae_log_weights(m, w, x, batch);
 }
 
 void vae_backward(Vae *m, VaeWork *w, const real *x, size_t batch)
@@ -275,4 +294,38 @@ double vae_loss(const VaeWork *w, size_t batch)
         for (size_t b = 0; b < batch; b++)
                 s -= w->log_w[b];
         return s;
+}
+
+void vae_eval(const Vae *m, VaeWork *w, const real *x, size_t batch, size_t n_samples, Rng *rng,
+              double *elbo, double *log_px)
+{
+        double *max = w->acc;              // running max of log_w
+        double *sum = w->acc + batch;      // running sum of exp(log_w - max)
+        double *tot = w->acc + 2 * batch;  // running sum of log_w
+
+        vae_encode(m, w, x, batch);
+        for (size_t s = 0; s < n_samples; s++) {
+                vae_draw_eps(w, m, batch, rng);
+                vae_log_weights(m, w, x, batch);
+                for (size_t b = 0; b < batch; b++) {
+                        double lw = w->log_w[b];
+                        if (s == 0) {
+                                max[b] = lw;
+                                sum[b] = 1;
+                                tot[b] = lw;
+                        } else {
+                                tot[b] += lw;
+                                if (lw > max[b]) {
+                                        sum[b] = sum[b] * exp(max[b] - lw) + 1;
+                                        max[b] = lw;
+                                } else {
+                                        sum[b] += exp(lw - max[b]);
+                                }
+                        }
+                }
+        }
+        for (size_t b = 0; b < batch; b++) {
+                *elbo += tot[b] / (double)n_samples;
+                *log_px += max[b] + log(sum[b]) - log((double)n_samples);
+        }
 }

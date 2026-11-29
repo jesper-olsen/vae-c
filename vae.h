@@ -48,6 +48,7 @@ typedef struct {
         real *d1, *d2, *logits;    // decoder
         real *log_w;               // cap
         real *g_logits, *g_d2, *g_d1, *g_z, *g_out, *g_h2, *g_h1;
+        double *acc;               // 3 * cap, scratch for vae_eval
 } VaeWork;
 
 // nn.Linear-style init: weights and biases ~ U(-1/sqrt(fan_in), 1/sqrt(fan_in)).
@@ -61,7 +62,11 @@ void vae_work_free(VaeWork *w);
 // Fill w->eps for `batch` examples.
 void vae_draw_eps(VaeWork *w, const Vae *m, size_t batch, Rng *rng);
 
-// x: batch x data, values in {0, 1}. Reads w->eps, writes w->log_w.
+// x: batch x data, values in {0, 1}.
+// vae_forward = vae_encode + vae_log_weights. The split lets vae_eval encode once and
+// then draw many samples of z per example.
+void vae_encode(const Vae *m, VaeWork *w, const real *x, size_t batch);        // writes w->out, w->scale
+void vae_log_weights(const Vae *m, VaeWork *w, const real *x, size_t batch);   // reads w->eps, writes w->log_w
 void vae_forward(const Vae *m, VaeWork *w, const real *x, size_t batch);
 
 // Accumulates d(loss)/d(params) into m->grads, where loss = -sum_b log_w[b].
@@ -70,5 +75,12 @@ void vae_backward(Vae *m, VaeWork *w, const real *x, size_t batch);
 
 // -sum_b log_w[b] (the quantity vae_backward differentiates).
 double vae_loss(const VaeWork *w, size_t batch);
+
+// Evaluation with n_samples draws of z per example, q(z | x) as the proposal. Adds to
+//   *elbo   : sum over examples of mean_s log_w
+//   *log_px : sum over examples of logsumexp_s(log_w) - log(n_samples)   (importance sampling)
+// Uses w->eps as scratch; draws noise from rng.
+void vae_eval(const Vae *m, VaeWork *w, const real *x, size_t batch, size_t n_samples, Rng *rng,
+              double *elbo, double *log_px);
 
 #endif
