@@ -44,11 +44,11 @@ writes, so it does not depend on the model architecture.
 `plots.py` also prints numbers that are handy for comparing models: KL per image, how many latent
 dimensions are active, and the 5-NN accuracy of the posterior means.
 
-![PNG](run1_recon.png)
-![PNG](run1_samples.png)
-![PNG](run1_morph.png)
-![PNG](run1_traverse.png)
-![PNG](run1_scatter.png)
+![recon](run1_recon.png)
+![samples](run1_samples.png)
+![morph](run1_morph.png)
+![traverse](run1_traverse.png)
+![scatter](run1_scatter.png)
 
 ## Files
 
