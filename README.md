@@ -44,11 +44,11 @@ writes, so it does not depend on the model architecture.
 `plots.py` also prints numbers that are handy for comparing models: KL per image, how many latent
 dimensions are active, and the 5-NN accuracy of the posterior means.
 
-![PNG](https://raw.githubusercontent.com/jesper-olsen/vae-c/run1_recon.png)
-![PNG](https://raw.githubusercontent.com/jesper-olsen/vae-c/run1_samples.png)
-![PNG](https://raw.githubusercontent.com/jesper-olsen/vae-c/run1_morph.png)
-![PNG](https://raw.githubusercontent.com/jesper-olsen/vae-c/run1_traverse.png)
-![PNG](https://raw.githubusercontent.com/jesper-olsen/vae-c/run1_scatter.png)
+![PNG](run1_recon.png)
+![PNG](run1_samples.png)
+![PNG](run1_morph.png)
+![PNG](run1_traverse.png)
+![PNG](run1_scatter.png)
 
 ## Files
 
