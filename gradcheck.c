@@ -1,5 +1,5 @@
 // Checks vae_forward against textbook formulas, vae_backward against central finite
-// differences, and vae_eval against a brute-force two-pass computation.
+// differences, vae_eval against a brute-force two-pass computation, and the model file round trip.
 // Build with double precision: make gradcheck
 
 #include "vae.h"
@@ -184,6 +184,62 @@ static int check_eval(void)
         return !ok;
 }
 
+// vae_save / vae_load: parameters come back bit-exact, and the loaded model gives the same log_w.
+static int check_save_load(void)
+{
+        enum { DATA = 20, LATENT = 5, BATCH = 4 };
+        const char *path = "gradcheck.tmp";
+        Rng rng;
+        Vae a, b;
+        VaeWork wa, wb;
+        rng_seed(&rng, 5);
+        if (vae_init(&a, DATA, LATENT, &rng) != VAE_OK || vae_work_init(&wa, &a, BATCH) != VAE_OK) {
+                fprintf(stderr, "out of memory\n");
+                return 1;
+        }
+        int ok = vae_save(&a, path) == VAE_OK && vae_load(&b, path) == VAE_OK;
+        double max_diff = -1, max_lw = -1;
+        if (ok) {
+                ok = b.data == a.data && b.latent == a.latent && b.n_params == a.n_params
+                     && vae_work_init(&wb, &b, BATCH) == VAE_OK;
+        }
+        if (ok) {
+                real x[BATCH * DATA];
+                for (size_t i = 0; i < BATCH * DATA; i++)
+                        x[i] = rng_uniform(&rng) < 0.5 ? 1 : 0;
+                vae_draw_eps(&wa, &a, BATCH, &rng);
+                for (size_t i = 0; i < BATCH * LATENT; i++)
+                        wb.eps[i] = wa.eps[i];
+                vae_forward(&a, &wa, x, BATCH);
+                vae_forward(&b, &wb, x, BATCH);
+                max_diff = 0;
+                for (size_t i = 0; i < a.n_params; i++)
+                        max_diff = fmax(max_diff, fabs(a.params[i] - b.params[i]));
+                max_lw = 0;
+                for (size_t i = 0; i < BATCH; i++)
+                        max_lw = fmax(max_lw, fabs(wa.log_w[i] - wb.log_w[i]));
+                ok = max_diff == 0 && max_lw == 0;
+                vae_work_free(&wb);
+                vae_free(&b);
+        }
+        // a file with extra bytes after the parameters must be rejected
+        FILE *f = fopen(path, "ab");
+        int trailing_rejected = 0;
+        if (f) {
+                fputc(0, f);
+                fclose(f);
+                Vae c;
+                trailing_rejected = vae_load(&c, path) != VAE_OK;
+        }
+        remove(path);
+        ok = ok && trailing_rejected;
+        printf("%-28s params max diff %.1e  log_w max diff %.1e  trailing byte rejected: %s  %s\n",
+               "save/load round trip", max_diff, max_lw, trailing_rejected ? "yes" : "NO", ok ? "ok" : "FAIL");
+        vae_work_free(&wa);
+        vae_free(&a);
+        return !ok;
+}
+
 int main(void)
 {
         int fail = 0;
@@ -192,6 +248,7 @@ int main(void)
         for (uint64_t seed = 1; seed <= 2; seed++)
                 fail |= check("mnist size, 600 stratified", 784, 128, 3, 600, seed);
         fail |= check_eval();
+        fail |= check_save_load();
         puts(fail ? "FAIL" : "PASS");
         return fail;
 }

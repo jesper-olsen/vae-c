@@ -1,6 +1,22 @@
 #include "vae.h"
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// Optional BLAS (-DVAE_BLAS): the linear layers become cblas_sgemm / cblas_dgemm calls.
+// Without it the plain loops below are used; both compute the same thing.
+#ifdef VAE_BLAS
+#ifdef __APPLE__
+#define ACCELERATE_NEW_LAPACK
+#include <Accelerate/Accelerate.h>
+#else
+#include <cblas.h>
+#endif
+// pick the routine that matches `real`
+#define gemm(...) _Generic((real)0, float: cblas_sgemm, double: cblas_dgemm)(__VA_ARGS__)
+#endif
+
 #include <tgmath.h>
 
 static const double LOG_2PI = 1.837877066409345483560659472811;
@@ -38,6 +54,13 @@ static void relu_bwd(real *g, const real *act, size_t n)
 // y[b][o] = b[o] + sum_i x[b][i] * w[o][i]
 static void linear_fwd(const Linear *l, const real *x, real *y, size_t batch)
 {
+#ifdef VAE_BLAS
+        for (size_t b = 0; b < batch; b++)
+                memcpy(y + b * l->out, l->b, l->out * sizeof(real));
+        // Y (batch x out) += X (batch x in) * W^T, W is out x in
+        gemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int)batch, (int)l->out, (int)l->in,
+             1, x, (int)l->in, l->w, (int)l->in, 1, y, (int)l->out);
+#else
         for (size_t b = 0; b < batch; b++) {
                 const real *xb = x + b * l->in;
                 real *yb = y + b * l->out;
@@ -49,11 +72,24 @@ static void linear_fwd(const Linear *l, const real *x, real *y, size_t batch)
                         yb[o] = acc + l->b[o];
                 }
         }
+#endif
 }
 
 // Accumulates gw, gb. If gx is not NULL it is overwritten with gy * w.
 static void linear_bwd(Linear *l, const real *x, const real *gy, real *gx, size_t batch)
 {
+#ifdef VAE_BLAS
+        for (size_t b = 0; b < batch; b++)
+                for (size_t o = 0; o < l->out; o++)
+                        l->gb[o] += gy[b * l->out + o];
+        // gW (out x in) += gY^T (out x batch) * X (batch x in)
+        gemm(CblasRowMajor, CblasTrans, CblasNoTrans, (int)l->out, (int)l->in, (int)batch,
+             1, gy, (int)l->out, x, (int)l->in, 1, l->gw, (int)l->in);
+        // gX (batch x in) = gY (batch x out) * W (out x in)
+        if (gx)
+                gemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)batch, (int)l->in, (int)l->out,
+                     1, gy, (int)l->out, l->w, (int)l->in, 0, gx, (int)l->in);
+#else
         for (size_t b = 0; b < batch; b++) {
                 const real *xb = x + b * l->in;
                 const real *gyb = gy + b * l->out;
@@ -73,6 +109,7 @@ static void linear_bwd(Linear *l, const real *x, const real *gy, real *gx, size_
                         }
                 }
         }
+#endif
 }
 
 /* ---- model ------------------------------------------------------------- */
@@ -132,6 +169,50 @@ void vae_free(Vae *m)
 void vae_zero_grad(Vae *m)
 {
         memset(m->grads, 0, m->n_params * sizeof(real));
+}
+
+enum { VAE_FILE_MAGIC = 0x31454156 };   // "VAE1", little endian
+enum { VAE_FILE_MAX_DIM = 1 << 16 };
+
+VaeStatus vae_save(const Vae *m, const char *path)
+{
+        FILE *f = fopen(path, "wb");
+        if (!f)
+                return VAE_ERR_IO;
+        uint32_t hdr[4] = {VAE_FILE_MAGIC, (uint32_t)m->data, (uint32_t)m->latent, (uint32_t)sizeof(real)};
+        int ok = fwrite(hdr, sizeof hdr[0], 4, f) == 4
+                 && fwrite(m->params, sizeof(real), m->n_params, f) == m->n_params;
+        if (fclose(f) != 0)
+                ok = 0;
+        return ok ? VAE_OK : VAE_ERR_IO;
+}
+
+VaeStatus vae_load(Vae *m, const char *path)
+{
+        FILE *f = fopen(path, "rb");
+        if (!f)
+                return VAE_ERR_IO;
+        uint32_t hdr[4];
+        if (fread(hdr, sizeof hdr[0], 4, f) != 4 || hdr[0] != VAE_FILE_MAGIC || hdr[3] != sizeof(real)
+            || hdr[1] == 0 || hdr[1] > VAE_FILE_MAX_DIM || hdr[2] == 0 || hdr[2] > VAE_FILE_MAX_DIM) {
+                fclose(f);
+                return VAE_ERR_IO;
+        }
+        Rng rng;   // initial values are overwritten below
+        rng_seed(&rng, 0);
+        VaeStatus s = vae_init(m, hdr[1], hdr[2], &rng);
+        if (s != VAE_OK) {
+                fclose(f);
+                return s;
+        }
+        // the file must hold exactly n_params values
+        if (fread(m->params, sizeof(real), m->n_params, f) != m->n_params || fgetc(f) != EOF) {
+                fclose(f);
+                vae_free(m);
+                return VAE_ERR_IO;
+        }
+        fclose(f);
+        return VAE_OK;
 }
 
 VaeStatus vae_work_init(VaeWork *w, const Vae *m, size_t cap)
@@ -199,9 +280,20 @@ void vae_encode(const Vae *m, VaeWork *w, const real *x, size_t batch)
         }
 }
 
+void vae_decode(const Vae *m, VaeWork *w, const real *z, size_t batch)
+{
+        size_t H = m->hidden;
+
+        linear_fwd(&m->dec[0], z, w->d1, batch);
+        relu(w->d1, batch * H);
+        linear_fwd(&m->dec[1], w->d1, w->d2, batch);
+        relu(w->d2, batch * H);
+        linear_fwd(&m->dec[2], w->d2, w->logits, batch);
+}
+
 void vae_log_weights(const Vae *m, VaeWork *w, const real *x, size_t batch)
 {
-        size_t D = m->data, L = m->latent, H = m->hidden;
+        size_t D = m->data, L = m->latent;
 
         // reparameterised sample
         for (size_t b = 0; b < batch; b++) {
@@ -212,12 +304,7 @@ void vae_log_weights(const Vae *m, VaeWork *w, const real *x, size_t batch)
                 }
         }
 
-        // generative network
-        linear_fwd(&m->dec[0], w->z, w->d1, batch);
-        relu(w->d1, batch * H);
-        linear_fwd(&m->dec[1], w->d1, w->d2, batch);
-        relu(w->d2, batch * H);
-        linear_fwd(&m->dec[2], w->d2, w->logits, batch);
+        vae_decode(m, w, w->z, batch);
 
         // log_w = log p(z) + log p(x | z) - log q(z | x), summed in double
         for (size_t b = 0; b < batch; b++) {

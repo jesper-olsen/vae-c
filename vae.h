@@ -20,6 +20,7 @@ typedef VAE_REAL real;
 typedef enum {
         VAE_OK,
         VAE_ERR_NOMEM,
+        VAE_ERR_IO,
 } VaeStatus;
 
 typedef struct {
@@ -59,8 +60,16 @@ void vae_zero_grad(Vae *m);
 [[nodiscard]] VaeStatus vae_work_init(VaeWork *w, const Vae *m, size_t cap);
 void vae_work_free(VaeWork *w);
 
+// Model file: 16-byte header (magic "VAE1", data, latent, sizeof(real); native byte order),
+// then the parameters. vae_load allocates *m from the header; release it with vae_free.
+[[nodiscard]] VaeStatus vae_save(const Vae *m, const char *path);
+[[nodiscard]] VaeStatus vae_load(Vae *m, const char *path);
+
 // Fill w->eps for `batch` examples.
 void vae_draw_eps(VaeWork *w, const Vae *m, size_t batch, Rng *rng);
+
+// Generative network only: w->logits (batch x data) = dec(z), z: batch x latent.
+void vae_decode(const Vae *m, VaeWork *w, const real *z, size_t batch);
 
 // x: batch x data, values in {0, 1}.
 // vae_forward = vae_encode + vae_log_weights. The split lets vae_eval encode once and

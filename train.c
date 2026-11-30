@@ -3,7 +3,9 @@
 //
 // usage: ./train <mnist-dir> [--latent_size N] [--batch_size N] [--test_batch_size N]
 //                [--max_iterations N] [--log_interval N] [--n_samples N]
-//                [--learning_rate X] [--seed N]
+//                [--learning_rate X] [--seed N] [--save FILE]
+//
+// --save writes the best-validation model (see vae_save); ./demo reads it.
 //
 // Differences from the repo: MNIST is binarized once (pixel ~ Bernoulli(intensity / 255), seeded)
 // instead of using Larochelle's binarization, with the same 50000 / 10000 / 10000 split (train and
@@ -25,6 +27,7 @@ enum { N_TRAIN = 50000, N_VALID = 10000, N_TEST = 10000 };
 
 typedef struct {
         const char *data_dir;
+        const char *save_path;
         size_t latent_size, batch_size, test_batch_size;
         size_t max_iterations, log_interval, n_samples;
         double learning_rate;
@@ -72,6 +75,8 @@ static bool parse_args(int argc, char **argv, Config *c)
                 } else if (!strcmp(k, "--seed")) {
                         ok = parse_size(v, &seed);
                         c->seed = seed;
+                } else if (!strcmp(k, "--save")) {
+                        c->save_path = v;
                 } else
                         ok = false;
                 if (!ok) {
@@ -146,7 +151,7 @@ int main(int argc, char **argv)
                 fprintf(stderr,
                         "usage: %s <mnist-dir> [--latent_size N] [--batch_size N] [--test_batch_size N]\n"
                         "          [--max_iterations N] [--log_interval N] [--n_samples N]\n"
-                        "          [--learning_rate X] [--seed N]\n", argv[0]);
+                        "          [--learning_rate X] [--seed N] [--save FILE]\n", argv[0]);
                 return 2;
         }
 
@@ -256,6 +261,13 @@ int main(int argc, char **argv)
                  &test_elbo, &test_log_px);
         printf("Best checkpoint: step %ld\tTest ELBO estimate: %-5.3f\tTest log p(x) estimate: %-5.3f\n",
                best_step, test_elbo, test_log_px);
+        if (cfg.save_path) {
+                if (vae_save(&model, cfg.save_path) != VAE_OK) {
+                        fprintf(stderr, "could not write %s\n", cfg.save_path);
+                        goto done;
+                }
+                printf("Saved best checkpoint (step %ld) to %s\n", best_step, cfg.save_path);
+        }
         printf("Total time: %.2f minutes\n", (now() - start_time) / 60);
         rc = 0;
 
