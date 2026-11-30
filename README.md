@@ -20,7 +20,7 @@ BLAS for the linear layers is on by default on macOS (Accelerate). On Linux use 
     ./train MNIST --save vae.model       # MNIST: directory with the four idx files
     ./demo vae.model MNIST --out run1    # writes the data files for the figures
     gnuplot -e "prefix='run1'" demo.gp   # run1_recon.png, run1_samples.png
-    python3 plots.py run1                # run1_morph/traverse/scatter/tsne.png + metrics
+    uv run plots.py run1                 # run1_morph/traverse/scatter/tsne.png + metrics
 
 `train` defaults match the original script: 30000 steps, batch 128, 128 latent dimensions, centered
 RMSprop at 1e-3, and a 1000-sample importance-sampled log p(x). `--n_samples 100` makes evaluation
@@ -28,8 +28,9 @@ much faster. Other options: `--latent_size --batch_size --test_batch_size --max_
 --log_interval --learning_rate --seed`. `demo` takes `--seed` and `--offset N` (use the N+1-th test
 image of each digit).
 
-`plots.py` needs numpy and matplotlib (scikit-learn for t-SNE). It reads only the files `demo`
-writes, so it does not depend on the model architecture.
+`plots.py` declares its dependencies (numpy, matplotlib, scikit-learn) inline, so `uv run` sets them
+up; with plain `python3 plots.py run1` install them yourself (t-SNE is skipped without scikit-learn).
+It reads only the files `demo` writes, so it does not depend on the model architecture.
 
 ## Figures
 
@@ -49,6 +50,7 @@ dimensions are active, and the 5-NN accuracy of the posterior means.
 ![morph](run1_morph.png)
 ![traverse](run1_traverse.png)
 ![scatter](run1_scatter.png)
+![tsne](run1_tsne.png)
 
 ## Files
 
@@ -86,6 +88,6 @@ as do the two vae-c runs, so the single-run differences above are within noise.
 ## Known limits
 
 This is the original's baseline model: a small MLP with a Bernoulli decoder. Samples from the prior
-are often smeared. In a 10000-step run, the 10 most informative of the 128 latent dimensions carried
-95% of the KL (17.6 nats per image in total). The `plots.py` metrics and figures are meant to show
-whether a model change improves on that.
+are often smeared. In a default 30000-step run only 9 of the 128 latent dimensions were active, and
+the 10 most informative carried 98% of the KL (17.7 nats per image in total). The `plots.py` metrics
+and figures are meant to show whether a model change improves on that.

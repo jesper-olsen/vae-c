@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# dependencies = ["numpy", "matplotlib", "scikit-learn"]
+# ///
 """Latent-space figures and a few comparison numbers for a model run through ./demo.
 
     python3 plots.py [PREFIX]            (default PREFIX = vae)
@@ -7,8 +11,9 @@ Reads  PREFIX_morph.dat/.txt, PREFIX_traverse.dat/.txt, PREFIX_latents.f32   (wr
 Writes PREFIX_morph.png, PREFIX_traverse.png, PREFIX_scatter.png, PREFIX_tsne.png
 
 It only reads those files, so it does not depend on the model architecture: anything that
-./demo can encode and decode with works. Needs numpy and matplotlib; t-SNE also needs
-scikit-learn and is skipped without it.
+./demo can encode and decode with works. `uv run plots.py PREFIX` installs the dependencies
+(numpy, matplotlib, scikit-learn) from the header above; with plain python3 install them yourself.
+t-SNE needs scikit-learn and is skipped without it.
 """
 import re
 import sys
@@ -118,11 +123,12 @@ def fig_scatter(lab, mu, sd):
 
 
 def fig_tsne(lab, mu, n=4000):
+    """Returns False (and writes nothing) if scikit-learn is missing."""
     try:
         from sklearn.manifold import TSNE
     except ImportError:
         print("scikit-learn not installed: skipping t-SNE")
-        return
+        return False
     n = min(n, len(mu))
     y = TSNE(n_components=2, perplexity=30, init="pca", random_state=0).fit_transform(mu[:n])
     fig, ax = plt.subplots(figsize=(6.2, 6))
@@ -134,6 +140,7 @@ def fig_tsne(lab, mu, n=4000):
     fig.tight_layout()
     fig.savefig(f"{prefix}_tsne.png", dpi=80)
     plt.close(fig)
+    return True
 
 
 def knn_accuracy(x, y, k=5, chunk=1000):
@@ -164,8 +171,10 @@ def main():
     fig_morph()
     fig_traverse()
     fig_scatter(lab, mu, sd)
-    fig_tsne(lab, mu)
-    print(f"wrote {prefix}_morph.png, {prefix}_traverse.png, {prefix}_scatter.png, {prefix}_tsne.png")
+    written = [f"{prefix}_{name}.png" for name in ("morph", "traverse", "scatter")]
+    if fig_tsne(lab, mu):
+        written.append(f"{prefix}_tsne.png")
+    print("wrote " + ", ".join(written))
 
 
 if __name__ == "__main__":
