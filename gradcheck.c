@@ -4,8 +4,10 @@
 
 #include "vae.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static_assert(sizeof(real) == sizeof(double), "build with -DVAE_REAL=double");
 
@@ -69,14 +71,14 @@ static double rel_err(double a, double num)
 }
 
 // n_probe == 0: check every parameter; otherwise a random sample of n_probe.
-static int check(const char *name, size_t data, size_t latent, size_t batch, size_t n_probe, uint64_t seed,
-                 real beta)
+static int check(const char *name, size_t data, size_t latent, size_t hidden, size_t batch, size_t n_probe,
+                 uint64_t seed, real beta)
 {
         Rng rng;
         Vae m;
         VaeWork w;
         rng_seed(&rng, seed);
-        if (vae_init(&m, data, latent, &rng) != VAE_OK || vae_work_init(&w, &m, batch) != VAE_OK) {
+        if (vae_init(&m, data, latent, hidden, &rng) != VAE_OK || vae_work_init(&w, &m, batch) != VAE_OK) {
                 fprintf(stderr, "out of memory\n");
                 return 1;
         }
@@ -155,7 +157,7 @@ static int check_eval(void)
         Vae m;
         VaeWork w;
         rng_seed(&rng, 11);
-        if (vae_init(&m, DATA, LATENT, &rng) != VAE_OK || vae_work_init(&w, &m, BATCH) != VAE_OK) {
+        if (vae_init(&m, DATA, LATENT, 2 * LATENT, &rng) != VAE_OK || vae_work_init(&w, &m, BATCH) != VAE_OK) {
                 fprintf(stderr, "out of memory\n");
                 return 1;
         }
@@ -200,23 +202,24 @@ static int check_eval(void)
         return !ok;
 }
 
-// vae_save / vae_load: parameters come back bit-exact, and the loaded model gives the same log_w.
+// vae_save / vae_load: parameters (and the hidden width) come back bit-exact, and the loaded model gives
+// the same log_w.
 static int check_save_load(void)
 {
-        enum { DATA = 20, LATENT = 5, BATCH = 4 };
+        enum { DATA = 20, LATENT = 5, HIDDEN = 9, BATCH = 4 };
         const char *path = "gradcheck.tmp";
         Rng rng;
         Vae a, b;
         VaeWork wa, wb;
         rng_seed(&rng, 5);
-        if (vae_init(&a, DATA, LATENT, &rng) != VAE_OK || vae_work_init(&wa, &a, BATCH) != VAE_OK) {
+        if (vae_init(&a, DATA, LATENT, HIDDEN, &rng) != VAE_OK || vae_work_init(&wa, &a, BATCH) != VAE_OK) {
                 fprintf(stderr, "out of memory\n");
                 return 1;
         }
         int ok = vae_save(&a, path) == VAE_OK && vae_load(&b, path) == VAE_OK;
         double max_diff = -1, max_lw = -1;
         if (ok) {
-                ok = b.data == a.data && b.latent == a.latent && b.n_params == a.n_params
+                ok = b.data == a.data && b.latent == a.latent && b.hidden == HIDDEN && b.n_params == a.n_params
                      && vae_work_init(&wb, &b, BATCH) == VAE_OK;
         }
         if (ok) {
@@ -249,7 +252,7 @@ static int check_save_load(void)
         }
         remove(path);
         ok = ok && trailing_rejected;
-        printf("%-28s params max diff %.1e  log_w max diff %.1e  trailing byte rejected: %s  %s\n",
+        printf("%-28s params max diff %.1e  log_w max diff %.1e  hidden kept, trailing byte rejected: %s  %s\n",
                "save/load round trip", max_diff, max_lw, trailing_rejected ? "yes" : "NO", ok ? "ok" : "FAIL");
         vae_work_free(&wa);
         vae_free(&a);
@@ -260,12 +263,15 @@ int main(void)
 {
         int fail = 0;
         for (uint64_t seed = 1; seed <= 3; seed++)
-                fail |= check("tiny, all parameters", 20, 5, 4, 0, seed, 1);
+                fail |= check("tiny, all parameters", 20, 5, 10, 4, 0, seed, 1);
         for (uint64_t seed = 1; seed <= 2; seed++)
-                fail |= check("mnist size, 600 stratified", 784, 128, 3, 600, seed, 1);
+                fail |= check("mnist size, 600 stratified", 784, 128, 256, 3, 600, seed, 1);
         // KL warm-up: the same checks with the KL term down-weighted
-        fail |= check("tiny, beta 0.3", 20, 5, 4, 0, 1, (real)0.3);
-        fail |= check("mnist size, beta 0.5", 784, 128, 3, 600, 3, (real)0.5);
+        fail |= check("tiny, beta 0.3", 20, 5, 10, 4, 0, 1, (real)0.3);
+        fail |= check("mnist size, beta 0.5", 784, 128, 256, 3, 600, 3, (real)0.5);
+        // hidden width other than 2 * latent: no layer is square any more
+        fail |= check("tiny, hidden 7", 20, 5, 7, 4, 0, 1, 1);
+        fail |= check("mnist size, hidden 300", 784, 128, 300, 3, 600, 4, 1);
         fail |= check_eval();
         fail |= check_save_load();
         puts(fail ? "FAIL" : "PASS");

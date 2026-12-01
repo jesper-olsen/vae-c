@@ -114,9 +114,8 @@ static void linear_bwd(Linear *l, const real *x, const real *gy, real *gx, size_
 
 /* ---- model ------------------------------------------------------------- */
 
-VaeStatus vae_init(Vae *m, size_t data, size_t latent, Rng *rng)
+VaeStatus vae_init(Vae *m, size_t data, size_t latent, size_t hidden, Rng *rng)
 {
-        size_t hidden = 2 * latent;
         size_t dims[6][2] = {
                 {data, hidden}, {hidden, hidden}, {hidden, 2 * latent},   // enc
                 {latent, hidden}, {hidden, hidden}, {hidden, data},       // dec
@@ -171,7 +170,7 @@ void vae_zero_grad(Vae *m)
         memset(m->grads, 0, m->n_params * sizeof(real));
 }
 
-enum { VAE_FILE_MAGIC = 0x31454156 };   // "VAE1", little endian
+enum { VAE_FILE_MAGIC = 0x32454156 };   // "VAE2", little endian
 enum { VAE_FILE_MAX_DIM = 1 << 16 };
 
 VaeStatus vae_save(const Vae *m, const char *path)
@@ -179,8 +178,9 @@ VaeStatus vae_save(const Vae *m, const char *path)
         FILE *f = fopen(path, "wb");
         if (!f)
                 return VAE_ERR_IO;
-        uint32_t hdr[4] = {VAE_FILE_MAGIC, (uint32_t)m->data, (uint32_t)m->latent, (uint32_t)sizeof(real)};
-        int ok = fwrite(hdr, sizeof hdr[0], 4, f) == 4
+        uint32_t hdr[5] = {VAE_FILE_MAGIC, (uint32_t)m->data, (uint32_t)m->latent, (uint32_t)m->hidden,
+                           (uint32_t)sizeof(real)};
+        int ok = fwrite(hdr, sizeof hdr[0], 5, f) == 5
                  && fwrite(m->params, sizeof(real), m->n_params, f) == m->n_params;
         if (fclose(f) != 0)
                 ok = 0;
@@ -192,15 +192,16 @@ VaeStatus vae_load(Vae *m, const char *path)
         FILE *f = fopen(path, "rb");
         if (!f)
                 return VAE_ERR_IO;
-        uint32_t hdr[4];
-        if (fread(hdr, sizeof hdr[0], 4, f) != 4 || hdr[0] != VAE_FILE_MAGIC || hdr[3] != sizeof(real)
-            || hdr[1] == 0 || hdr[1] > VAE_FILE_MAX_DIM || hdr[2] == 0 || hdr[2] > VAE_FILE_MAX_DIM) {
+        uint32_t hdr[5];
+        if (fread(hdr, sizeof hdr[0], 5, f) != 5 || hdr[0] != VAE_FILE_MAGIC || hdr[4] != sizeof(real)
+            || hdr[1] == 0 || hdr[1] > VAE_FILE_MAX_DIM || hdr[2] == 0 || hdr[2] > VAE_FILE_MAX_DIM
+            || hdr[3] == 0 || hdr[3] > VAE_FILE_MAX_DIM) {
                 fclose(f);
                 return VAE_ERR_IO;
         }
         Rng rng;   // initial values are overwritten below
         rng_seed(&rng, 0);
-        VaeStatus s = vae_init(m, hdr[1], hdr[2], &rng);
+        VaeStatus s = vae_init(m, hdr[1], hdr[2], hdr[3], &rng);
         if (s != VAE_OK) {
                 fclose(f);
                 return s;

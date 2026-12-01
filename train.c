@@ -3,8 +3,11 @@
 //
 // usage: ./train <mnist-dir> [--latent_size N] [--batch_size N] [--test_batch_size N]
 //                [--max_iterations N] [--log_interval N] [--n_samples N]
-//                [--learning_rate X] [--seed N] [--save FILE]
+//                [--learning_rate X] [--seed N] [--save FILE] [--hidden_size N]
 //                [--lr_final X] [--kl_warmup N] [--validate_last 0|1]
+//
+// --hidden_size N sets the width of both hidden layers of encoder and decoder (default 2 * latent_size,
+// as in the original script).
 //
 // --save writes the best-validation model (see vae_save); ./demo reads it.
 //
@@ -37,7 +40,7 @@ enum { N_TRAIN = 50000, N_VALID = 10000, N_TEST = 10000 };
 typedef struct {
         const char *data_dir;
         const char *save_path;
-        size_t latent_size, batch_size, test_batch_size;
+        size_t latent_size, hidden_size, batch_size, test_batch_size;   // hidden_size 0 = 2 * latent_size
         size_t max_iterations, log_interval, n_samples;
         double learning_rate;
         double lr_final;       // 0 = constant learning rate
@@ -76,6 +79,8 @@ static bool parse_args(int argc, char **argv, Config *c)
                 bool ok = true;
                 if (!strcmp(k, "--latent_size"))
                         ok = parse_size(v, &c->latent_size);
+                else if (!strcmp(k, "--hidden_size"))
+                        ok = parse_size(v, &c->hidden_size);
                 else if (!strcmp(k, "--batch_size"))
                         ok = parse_size(v, &c->batch_size);
                 else if (!strcmp(k, "--test_batch_size"))
@@ -194,7 +199,7 @@ int main(int argc, char **argv)
                 fprintf(stderr,
                         "usage: %s <mnist-dir> [--latent_size N] [--batch_size N] [--test_batch_size N]\n"
                         "          [--max_iterations N] [--log_interval N] [--n_samples N]\n"
-                        "          [--learning_rate X] [--seed N] [--save FILE]\n"
+                        "          [--learning_rate X] [--seed N] [--save FILE] [--hidden_size N]\n"
                         "          [--lr_final X] [--kl_warmup N] [--validate_last 0|1]\n", argv[0]);
                 return 2;
         }
@@ -234,9 +239,10 @@ int main(int argc, char **argv)
                mean_pixel(test, N_TEST));
 
         size_t cap = cfg.batch_size > cfg.test_batch_size ? cfg.batch_size : cfg.test_batch_size;
+        size_t hidden = cfg.hidden_size ? cfg.hidden_size : 2 * cfg.latent_size;
         x = malloc(cap * MNIST_PIXELS * sizeof(real));
         perm = malloc(N_TRAIN * sizeof(size_t));
-        if (!x || !perm || vae_init(&model, MNIST_PIXELS, cfg.latent_size, &rng) != VAE_OK
+        if (!x || !perm || vae_init(&model, MNIST_PIXELS, cfg.latent_size, hidden, &rng) != VAE_OK
             || vae_work_init(&work, &model, cap) != VAE_OK
             || !rmsprop_init(&opt, model.n_params, (real)cfg.learning_rate)) {
                 fprintf(stderr, "out of memory\n");
@@ -247,6 +253,7 @@ int main(int argc, char **argv)
                 fprintf(stderr, "out of memory\n");
                 goto done;
         }
+        printf("Model: latent %zu, hidden %zu, %zu parameters\n", model.latent, model.hidden, model.n_params);
         for (size_t i = 0; i < N_TRAIN; i++)
                 perm[i] = i;
         shuffle(perm, N_TRAIN, &rng);

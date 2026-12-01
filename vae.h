@@ -55,15 +55,16 @@ typedef struct {
 } VaeWork;
 
 // nn.Linear-style init: weights and biases ~ U(-1/sqrt(fan_in), 1/sqrt(fan_in)).
-[[nodiscard]] VaeStatus vae_init(Vae *m, size_t data, size_t latent, Rng *rng);
+// `hidden` is the width of both hidden layers (the original script uses 2 * latent).
+[[nodiscard]] VaeStatus vae_init(Vae *m, size_t data, size_t latent, size_t hidden, Rng *rng);
 void vae_free(Vae *m);
 void vae_zero_grad(Vae *m);
 
 [[nodiscard]] VaeStatus vae_work_init(VaeWork *w, const Vae *m, size_t cap);
 void vae_work_free(VaeWork *w);
 
-// Model file: 16-byte header (magic "VAE1", data, latent, sizeof(real); native byte order),
-// then the parameters. vae_load allocates *m from the header; release it with vae_free.
+// Model file: 20-byte header (magic "VAE2", data, latent, hidden, sizeof(real) as uint32, native
+// byte order), then the parameters. vae_load allocates *m from the header; release it with vae_free.
 [[nodiscard]] VaeStatus vae_save(const Vae *m, const char *path);
 [[nodiscard]] VaeStatus vae_load(Vae *m, const char *path);
 
