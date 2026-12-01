@@ -10,6 +10,7 @@
 static_assert(sizeof(real) == sizeof(double), "build with -DVAE_REAL=double");
 
 static const double PI = 3.14159265358979323846264338327950288;
+static const double TOLERANCE = 1e-5;   // worst relative gradient error accepted
 
 static const char *param_name(const Vae *m, size_t idx, char *buf, size_t n)
 {
@@ -48,8 +49,28 @@ static double reference_log_w(const Vae *m, const VaeWork *w, const real *x, siz
         return log_pz + log_px - log_qz;
 }
 
+// Central difference of vae_loss w.r.t. params[idx] with step h (same x and eps).
+static double fd_deriv(Vae *m, VaeWork *w, const real *x, size_t batch, size_t idx, double h)
+{
+        real orig = m->params[idx];
+        m->params[idx] = orig + h;
+        vae_forward(m, w, x, batch);
+        double lp = vae_loss(w, batch);
+        m->params[idx] = orig - h;
+        vae_forward(m, w, x, batch);
+        double lm = vae_loss(w, batch);
+        m->params[idx] = orig;
+        return (lp - lm) / (2 * h);
+}
+
+static double rel_err(double a, double num)
+{
+        return fabs(a - num) / (fabs(a) + fabs(num) + 1e-3);
+}
+
 // n_probe == 0: check every parameter; otherwise a random sample of n_probe.
-static int check(const char *name, size_t data, size_t latent, size_t batch, size_t n_probe, uint64_t seed)
+static int check(const char *name, size_t data, size_t latent, size_t batch, size_t n_probe, uint64_t seed,
+                 real beta)
 {
         Rng rng;
         Vae m;
@@ -60,6 +81,7 @@ static int check(const char *name, size_t data, size_t latent, size_t batch, siz
                 return 1;
         }
 
+        w.beta = beta;   // the loss being differentiated is vae_loss = sum(beta * kl - rec)
         real *x = malloc(batch * data * sizeof(real));
         real *analytic = malloc(m.n_params * sizeof(real));
         if (!x || !analytic) {
@@ -99,18 +121,12 @@ static int check(const char *name, size_t data, size_t latent, size_t batch, siz
                         size_t size = t % 2 ? l->out : l->in * l->out;
                         idx = (size_t)(base - m.params) + rng_next(&rng) % size;
                 }
-                real orig = m.params[idx];
-                m.params[idx] = orig + h;
-                vae_forward(&m, &w, x, batch);
-                double lp = vae_loss(&w, batch);
-                m.params[idx] = orig - h;
-                vae_forward(&m, &w, x, batch);
-                double lm = vae_loss(&w, batch);
-                m.params[idx] = orig;
-
-                double num = (lp - lm) / (2 * h);
                 double a = analytic[idx];
-                double err = fabs(a - num) / (fabs(a) + fabs(num) + 1e-3);
+                double err = rel_err(a, fd_deriv(&m, &w, x, batch, idx, h));
+                // A ReLU kink inside the +-h stencil makes the central difference wrong at this step but not
+                // at a smaller one; a real gradient error persists. So retry once with h / 10.
+                if (err > TOLERANCE)
+                        err = fmin(err, rel_err(a, fd_deriv(&m, &w, x, batch, idx, h / 10)));
                 if (err > worst) {
                         worst = err;
                         worst_idx = idx;
@@ -118,7 +134,7 @@ static int check(const char *name, size_t data, size_t latent, size_t batch, siz
         }
 
         char buf[16];
-        int ok = fwd_err < 1e-12 && worst < 1e-5;
+        int ok = fwd_err < 1e-12 && worst < TOLERANCE;
         printf("%-28s params %-7zu probed %-7zu forward rel err %.1e  grad worst err %.1e (%s)  %s\n",
                name, m.n_params, n, fwd_err, worst, param_name(&m, worst_idx, buf, sizeof buf),
                ok ? "ok" : "FAIL");
@@ -244,9 +260,12 @@ int main(void)
 {
         int fail = 0;
         for (uint64_t seed = 1; seed <= 3; seed++)
-                fail |= check("tiny, all parameters", 20, 5, 4, 0, seed);
+                fail |= check("tiny, all parameters", 20, 5, 4, 0, seed, 1);
         for (uint64_t seed = 1; seed <= 2; seed++)
-                fail |= check("mnist size, 600 stratified", 784, 128, 3, 600, seed);
+                fail |= check("mnist size, 600 stratified", 784, 128, 3, 600, seed, 1);
+        // KL warm-up: the same checks with the KL term down-weighted
+        fail |= check("tiny, beta 0.3", 20, 5, 4, 0, 1, (real)0.3);
+        fail |= check("mnist size, beta 0.5", 784, 128, 3, 600, 3, (real)0.5);
         fail |= check_eval();
         fail |= check_save_load();
         puts(fail ? "FAIL" : "PASS");

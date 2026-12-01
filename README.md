@@ -25,12 +25,28 @@ BLAS for the linear layers is on by default on macOS (Accelerate). On Linux use 
 `train` defaults match the original script: 30000 steps, batch 128, 128 latent dimensions, centered
 RMSprop at 1e-3, and a 1000-sample importance-sampled log p(x). `--n_samples 100` makes evaluation
 much faster. Other options: `--latent_size --batch_size --test_batch_size --max_iterations
---log_interval --learning_rate --seed`. `demo` takes `--seed` and `--offset N` (use the N+1-th test
-image of each digit).
+--log_interval --learning_rate --seed`, and the training tweaks below. `demo` takes `--seed` and
+`--offset N` (use the N+1-th test image of each digit).
 
 `plots.py` declares its dependencies (numpy, matplotlib, scikit-learn) inline, so `uv run` sets them
 up; with plain `python3 plots.py run1` install them yourself (t-SNE is skipped without scikit-learn).
 It reads only the files `demo` writes, so it does not depend on the model architecture.
+
+## Training tweaks
+
+Not in the original script and off by default, so a plain `./train` is still the original:
+
+    ./train MNIST --lr_final 1e-4 --kl_warmup 5000 --validate_last 1 --save vae.model
+
+- `--lr_final X` decays the learning rate exponentially from `--learning_rate` to X over the run.
+  Decaying fast in a short run freezes an under-trained model; use it with a long enough run.
+- `--kl_warmup N` ramps the weight of the KL term linearly from 0 to 1 over the first N steps.
+  Validation and test numbers always use the true ELBO.
+- `--validate_last 1` also validates after the last step. The original only validates at multiples
+  of `--log_interval`, so without this the end of a decayed run is never considered.
+
+Compare runs with the `plots.py` metrics: warm-up mainly changes how much information the latent
+code carries (KL per image, active dimensions).
 
 ## Figures
 
@@ -45,13 +61,6 @@ It reads only the files `demo` writes, so it does not depend on the model archit
 `plots.py` also prints numbers that are handy for comparing models: KL per image, how many latent
 dimensions are active, and the 5-NN accuracy of the posterior means.
 
-![recon](run1_recon.png)
-![samples](run1_samples.png)
-![morph](run1_morph.png)
-![traverse](run1_traverse.png)
-![scatter](run1_scatter.png)
-![tsne](run1_tsne.png)
-
 ## Files
 
 | File | Contents |
@@ -61,7 +70,7 @@ dimensions are active, and the 5-NN accuracy of the posterior means.
 | `rng.c/.h` | xoshiro256** with uniform and normal samplers |
 | `train.c` | binarization, 50000/10000/10000 split, training loop, evaluation, `--save` |
 | `demo.c`, `demo.gp`, `plots.py` | figure data and plotting |
-| `gradcheck.c` | finite-difference gradient check, forward against textbook formulas, evaluator against a two-pass computation, model file round trip |
+| `gradcheck.c` | finite-difference gradient check (also with the KL weight below 1), forward against textbook formulas, evaluator against a two-pass computation, model file round trip |
 
 ## Results
 

@@ -4,8 +4,16 @@
 // usage: ./train <mnist-dir> [--latent_size N] [--batch_size N] [--test_batch_size N]
 //                [--max_iterations N] [--log_interval N] [--n_samples N]
 //                [--learning_rate X] [--seed N] [--save FILE]
+//                [--lr_final X] [--kl_warmup N] [--validate_last 0|1]
 //
 // --save writes the best-validation model (see vae_save); ./demo reads it.
+//
+// Optional training changes, all off by default (the defaults are the original script):
+//   --lr_final X        learning rate decays exponentially from --learning_rate to X over the run
+//   --kl_warmup N       weight of the KL term ramps linearly from 0 to 1 over the first N steps
+//   --validate_last 1   also validate after the last step (the original only validates at multiples
+//                       of --log_interval, so the end of a decayed run would never be considered)
+// Validation and test numbers always use the true ELBO / log p(x).
 //
 // Differences from the repo: MNIST is binarized once (pixel ~ Bernoulli(intensity / 255), seeded)
 // instead of using Larochelle's binarization, with the same 50000 / 10000 / 10000 split (train and
@@ -18,6 +26,7 @@
 #include "rng.h"
 #include "vae.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,15 +40,23 @@ typedef struct {
         size_t latent_size, batch_size, test_batch_size;
         size_t max_iterations, log_interval, n_samples;
         double learning_rate;
+        double lr_final;       // 0 = constant learning rate
+        size_t kl_warmup;      // 0 = no warm-up
+        bool validate_last;
         uint64_t seed;
 } Config;
 
-static bool parse_size(const char *s, size_t *out)
+static bool parse_count(const char *s, size_t *out)   // >= 0
 {
         char *end;
         unsigned long long v = strtoull(s, &end, 10);
         *out = (size_t)v;
-        return *s && !*end && v > 0;
+        return *s && !*end;
+}
+
+static bool parse_size(const char *s, size_t *out)   // > 0
+{
+        return parse_count(s, out) && *out > 0;
 }
 
 static bool parse_args(int argc, char **argv, Config *c)
@@ -77,6 +94,15 @@ static bool parse_args(int argc, char **argv, Config *c)
                         c->seed = seed;
                 } else if (!strcmp(k, "--save")) {
                         c->save_path = v;
+                } else if (!strcmp(k, "--lr_final")) {
+                        c->lr_final = strtod(v, &end);
+                        ok = *v && !*end && c->lr_final > 0;
+                } else if (!strcmp(k, "--kl_warmup")) {
+                        ok = parse_count(v, &c->kl_warmup);
+                } else if (!strcmp(k, "--validate_last")) {
+                        size_t flag;
+                        ok = parse_count(v, &flag) && flag <= 1;
+                        c->validate_last = flag;
                 } else
                         ok = false;
                 if (!ok) {
@@ -85,6 +111,23 @@ static bool parse_args(int argc, char **argv, Config *c)
                 }
         }
         return true;
+}
+
+// learning rate at `step`: exponential decay from learning_rate to lr_final at the last step
+static double lr_at(const Config *c, size_t step)
+{
+        if (c->lr_final <= 0 || c->max_iterations < 2)
+                return c->learning_rate;
+        double t = (double)step / (double)(c->max_iterations - 1);
+        return c->learning_rate * pow(c->lr_final / c->learning_rate, t);
+}
+
+// weight of the KL term at `step`: linear ramp from 0 to 1 over the first kl_warmup steps
+static double beta_at(const Config *c, size_t step)
+{
+        if (c->kl_warmup == 0 || step >= c->kl_warmup)
+                return 1;
+        return (double)step / (double)c->kl_warmup;
 }
 
 static double now(void)
@@ -151,7 +194,8 @@ int main(int argc, char **argv)
                 fprintf(stderr,
                         "usage: %s <mnist-dir> [--latent_size N] [--batch_size N] [--test_batch_size N]\n"
                         "          [--max_iterations N] [--log_interval N] [--n_samples N]\n"
-                        "          [--learning_rate X] [--seed N] [--save FILE]\n", argv[0]);
+                        "          [--learning_rate X] [--seed N] [--save FILE]\n"
+                        "          [--lr_final X] [--kl_warmup N] [--validate_last 0|1]\n", argv[0]);
                 return 2;
         }
 
@@ -224,6 +268,8 @@ int main(int argc, char **argv)
                 load_batch(x, train, perm + pos, b);
                 pos += b;
 
+                opt.lr = (real)lr_at(&cfg, step);
+                work.beta = (real)beta_at(&cfg, step);
                 vae_zero_grad(&model);
                 vae_draw_eps(&work, &model, b, &rng);
                 vae_forward(&model, &work, x, b);
@@ -231,16 +277,23 @@ int main(int argc, char **argv)
                 rmsprop_step(&opt, model.params, model.grads);
                 examples += b;
 
-                if (step % cfg.log_interval == 0) {
+                bool last = step + 1 == cfg.max_iterations;
+                if (step % cfg.log_interval == 0 || (cfg.validate_last && last)) {
                         train_time += now() - t0;
-                        double train_elbo = -vae_loss(&work, b) / (double)b;   // last minibatch only
+                        double train_elbo = 0;   // true ELBO of the last minibatch only
+                        for (size_t k = 0; k < b; k++)
+                                train_elbo += work.log_w[k];
+                        train_elbo /= (double)b;
                         double valid_elbo, valid_log_px;
                         evaluate(&model, &work, valid, N_VALID, cfg.test_batch_size, cfg.n_samples,
                                  &rng, x, &valid_elbo, &valid_log_px);
                         printf("Step %-10zu\tTrain ELBO estimate: %-5.3f\tValidation ELBO estimate: %-5.3f\t"
-                               "Validation log p(x) estimate: %-5.3f\tSpeed: %-5.2e examples/s\n",
+                               "Validation log p(x) estimate: %-5.3f\tSpeed: %-5.2e examples/s",
                                step, train_elbo, valid_elbo, valid_log_px,
                                train_time > 0 ? (double)examples / train_time : 0.0);
+                        if (cfg.lr_final > 0 || cfg.kl_warmup > 0)
+                                printf("\tlr: %.2e\tbeta: %.2f", (double)opt.lr, (double)work.beta);
+                        printf("\n");
                         fflush(stdout);
                         if (valid_elbo > best_valid_elbo) {
                                 best_valid_elbo = valid_elbo;

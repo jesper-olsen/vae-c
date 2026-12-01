@@ -224,7 +224,7 @@ VaeStatus vae_work_init(VaeWork *w, const Vae *m, size_t cap)
         } slots[] = {
                 {&w->eps, cap * L}, {&w->h1, cap * H}, {&w->h2, cap * H}, {&w->out, cap * 2 * L},
                 {&w->scale, cap * L}, {&w->z, cap * L}, {&w->d1, cap * H}, {&w->d2, cap * H},
-                {&w->logits, cap * D}, {&w->log_w, cap},
+                {&w->logits, cap * D}, {&w->log_w, cap}, {&w->rec, cap}, {&w->kl, cap},
                 {&w->g_logits, cap * D}, {&w->g_d2, cap * H}, {&w->g_d1, cap * H}, {&w->g_z, cap * L},
                 {&w->g_out, cap * 2 * L}, {&w->g_h2, cap * H}, {&w->g_h1, cap * H},
         };
@@ -240,6 +240,7 @@ VaeStatus vae_work_init(VaeWork *w, const Vae *m, size_t cap)
                 return VAE_ERR_NOMEM;
         }
         w->cap = cap;
+        w->beta = 1;
 
         real *p = w->mem;
         for (size_t i = 0; i < n_slots; i++) {
@@ -324,7 +325,10 @@ void vae_log_weights(const Vae *m, VaeWork *w, const real *x, size_t batch)
                         double l = lg[i];
                         log_px += l * xb[i] - (l > 0 ? l : 0) - log1p(exp(-fabs(l)));
                 }
-                w->log_w[b] = (real)(log_pz + log_px - log_qz);
+                double kl = log_qz - log_pz;
+                w->rec[b] = (real)log_px;
+                w->kl[b] = (real)kl;
+                w->log_w[b] = (real)(log_px - kl);
         }
 }
 
@@ -349,21 +353,22 @@ void vae_backward(Vae *m, VaeWork *w, const real *x, size_t batch)
         relu_bwd(w->g_d1, w->d1, batch * H);
         linear_bwd(&m->dec[0], w->z, w->g_d1, w->g_z, batch);
 
-        // z = loc + scale * eps.
-        // dL/dz = g_z + z   (the + z is from -log p(z)).
+        // loss = -log p(x | z) + beta * (log q(z | x) - log p(z)), z = loc + scale * eps.
+        // dL/dz = g_z + beta * z   (the beta * z is from -beta * log p(z)).
         // Total derivative of log q(z | x) w.r.t. loc is 0 and w.r.t. scale is -1/scale
         // (the z-path and the explicit path cancel), so
-        //   dL/dloc = dL/dz,   dL/dscale = dL/dz * eps - 1/scale,
+        //   dL/dloc = dL/dz,   dL/dscale = dL/dz * eps - beta/scale,
         // and scale = softplus(scale_arg) gives d scale / d scale_arg = sigmoid(scale_arg).
+        const real beta = w->beta;
         for (size_t b = 0; b < batch; b++) {
                 const real *scale_arg = w->out + b * 2 * L + L;
                 real *g_loc = w->g_out + b * 2 * L;
                 real *g_scale_arg = g_loc + L;
                 for (size_t j = 0; j < L; j++) {
                         size_t k = b * L + j;
-                        real gz = w->g_z[k] + w->z[k];
+                        real gz = w->g_z[k] + beta * w->z[k];
                         g_loc[j] = gz;
-                        g_scale_arg[j] = (gz * w->eps[k] - 1 / w->scale[k]) * sigmoid(scale_arg[j]);
+                        g_scale_arg[j] = (gz * w->eps[k] - beta / w->scale[k]) * sigmoid(scale_arg[j]);
                 }
         }
 
@@ -379,7 +384,7 @@ double vae_loss(const VaeWork *w, size_t batch)
 {
         double s = 0;
         for (size_t b = 0; b < batch; b++)
-                s -= w->log_w[b];
+                s += (double)w->beta * w->kl[b] - w->rec[b];
         return s;
 }
 

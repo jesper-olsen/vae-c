@@ -39,7 +39,8 @@ typedef struct {
 } Vae;
 
 // Activations and gradient buffers for up to `cap` examples. Input: eps.
-// Output of vae_forward: log_w.
+// Output of vae_forward: log_w (single-sample ELBO estimate = rec - kl), with
+// rec = log p(x | z) and kl = log q(z | x) - log p(z) kept separately.
 typedef struct {
         size_t cap;
         real *mem;
@@ -47,7 +48,8 @@ typedef struct {
         real *h1, *h2, *out;       // encoder: hidden, hidden, [loc | scale_arg]
         real *scale, *z;           // softplus(scale_arg), loc + scale * eps
         real *d1, *d2, *logits;    // decoder
-        real *log_w;               // cap
+        real *log_w, *rec, *kl;    // cap each
+        real beta;                 // weight of kl in the training objective (vae_loss, vae_backward); 1 = ELBO
         real *g_logits, *g_d2, *g_d1, *g_z, *g_out, *g_h2, *g_h1;
         double *acc;               // 3 * cap, scratch for vae_eval
 } VaeWork;
@@ -78,11 +80,13 @@ void vae_encode(const Vae *m, VaeWork *w, const real *x, size_t batch);        /
 void vae_log_weights(const Vae *m, VaeWork *w, const real *x, size_t batch);   // reads w->eps, writes w->log_w
 void vae_forward(const Vae *m, VaeWork *w, const real *x, size_t batch);
 
-// Accumulates d(loss)/d(params) into m->grads, where loss = -sum_b log_w[b].
+// Accumulates d(loss)/d(params) into m->grads, where loss = vae_loss(w, batch).
 // Must follow vae_forward on the same x and w; call vae_zero_grad first.
 void vae_backward(Vae *m, VaeWork *w, const real *x, size_t batch);
 
-// -sum_b log_w[b] (the quantity vae_backward differentiates).
+// sum_b (beta * kl[b] - rec[b]): the training objective vae_backward differentiates.
+// With w->beta = 1 (the default) this is -sum_b log_w[b]; beta < 1 is KL warm-up.
+// vae_eval always uses the true ELBO and ignores beta.
 double vae_loss(const VaeWork *w, size_t batch);
 
 // Evaluation with n_samples draws of z per example, q(z | x) as the proposal. Adds to
